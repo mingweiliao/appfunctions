@@ -19,6 +19,8 @@ import android.app.AppInteractionAttribution
 import android.app.PendingIntent
 import android.os.Build
 import androidx.appfunctions.AppFunctionData
+import androidx.appfunctions.AppFunctionInputRequiredException
+import androidx.appfunctions.AppFunctionInputResponse
 import androidx.appfunctions.AppFunctionManager
 import androidx.appfunctions.ExecuteAppFunctionRequest
 import androidx.appfunctions.ExecuteAppFunctionResponse
@@ -62,12 +64,19 @@ class ExecuteAppFunctionUseCase
          * @param threadId Chat thread ID used for interaction attribution on API 37+ and to cache
          *   the [android.app.AppInteractionSession]. Callers without a real chat thread should
          *   pass a stable default thread ID so the session is reused.
+         * @param inputResponses Answers to the input requests of a previous call of [function] that
+         *   returned [ExecuteAppFunctionResult.InputRequired], keyed by request key.
+         * @param sealedRequestState The previous call's
+         *   [androidx.appfunctions.AppFunctionInputRequiredException.sealedRequestState], sent back
+         *   unchanged.
          * @return An [ExecuteAppFunctionResult].
          */
         suspend operator fun invoke(
             function: AppFunctionMetadata,
             parameters: AppFunctionData,
             threadId: String,
+            inputResponses: Map<String, AppFunctionInputResponse> = emptyMap(),
+            sealedRequestState: ByteArray? = null,
         ): ExecuteAppFunctionResult {
             if (function.packageName == AgentInternalTools.INTERNAL_TOOL_PACKAGE) {
                 val availableApps =
@@ -93,27 +102,24 @@ class ExecuteAppFunctionUseCase
 
             grantAppFunctionUriPermissionsUseCase(function, parameters)
 
-            val request =
-                if (Build.VERSION.SDK_INT >= 37) {
-                    val uri = "appfunctions-agent://chat?threadId=$threadId".toUri()
-                    ExecuteAppFunctionRequest(
-                        targetPackageName = function.packageName,
-                        functionIdentifier = function.id,
-                        functionParameters = parameters,
-                        attribution =
-                            AppInteractionAttribution.Builder(
-                                AppInteractionAttribution.INTERACTION_TYPE_USER_QUERY,
-                            )
-                                .setInteractionUri(uri)
-                                .build(),
+            val requestBuilder =
+                ExecuteAppFunctionRequest.Builder(
+                    targetPackageName = function.packageName,
+                    functionIdentifier = function.id,
+                    functionParameters = parameters,
+                ).setInputResponses(inputResponses)
+                    .setSealedRequestState(sealedRequestState)
+            if (Build.VERSION.SDK_INT >= 37) {
+                val uri = "appfunctions-agent://chat?threadId=$threadId".toUri()
+                requestBuilder.setAttribution(
+                    AppInteractionAttribution.Builder(
+                        AppInteractionAttribution.INTERACTION_TYPE_USER_QUERY,
                     )
-                } else {
-                    ExecuteAppFunctionRequest(
-                        targetPackageName = function.packageName,
-                        functionIdentifier = function.id,
-                        functionParameters = parameters,
-                    )
-                }
+                        .setInteractionUri(uri)
+                        .build(),
+                )
+            }
+            val request = requestBuilder.build()
 
             return try {
                 // Session acquisition is inside the try so that failures (e.g. the user denying
@@ -160,7 +166,11 @@ class ExecuteAppFunctionUseCase
                         }
                     }
                     is ExecuteAppFunctionResponse.Error -> {
-                        ExecuteAppFunctionResult.Error(response.error)
+                        when (val error = response.error) {
+                            is AppFunctionInputRequiredException ->
+                                ExecuteAppFunctionResult.InputRequired(error)
+                            else -> ExecuteAppFunctionResult.Error(error)
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -218,4 +228,11 @@ sealed class ExecuteAppFunctionResult {
     ) : ExecuteAppFunctionResult()
 
     data class Error(val exception: Exception) : ExecuteAppFunctionResult()
+
+    /**
+     * The function needs input from the caller before it can proceed. Call it again with the same
+     * parameters and answers to [AppFunctionInputRequiredException.inputRequests] as
+     * `inputResponses`.
+     */
+    data class InputRequired(val exception: AppFunctionInputRequiredException) : ExecuteAppFunctionResult()
 }

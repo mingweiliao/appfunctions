@@ -28,8 +28,10 @@ import com.example.appfunctions.agent.data.DataStoreSettingsRepository
 import com.example.appfunctions.agent.data.FileDownloadHelper
 import com.example.appfunctions.agent.data.FileDownloadHelperImpl
 import com.example.appfunctions.agent.data.InMemoryAppInteractionSessionRepository
+import com.example.appfunctions.agent.data.InMemoryPendingElicitationRepository
 import com.example.appfunctions.agent.data.InMemoryPendingIntentRepository
 import com.example.appfunctions.agent.data.LlmProviderFactoryImpl
+import com.example.appfunctions.agent.data.PendingElicitationRepository
 import com.example.appfunctions.agent.data.PendingIntentRepository
 import com.example.appfunctions.agent.data.ResultImageReader
 import com.example.appfunctions.agent.data.ResultImageReaderImpl
@@ -71,6 +73,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindPendingIntentRepository(impl: InMemoryPendingIntentRepository): PendingIntentRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindPendingElicitationRepository(impl: InMemoryPendingElicitationRepository): PendingElicitationRepository
 
     @Binds
     @Singleton

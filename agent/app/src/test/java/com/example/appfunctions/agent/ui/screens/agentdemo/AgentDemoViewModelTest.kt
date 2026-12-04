@@ -15,6 +15,7 @@
  */
 package com.example.appfunctions.agent.ui.screens.agentdemo
 
+import android.app.PendingIntent
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelStore
 import com.example.appfunctions.agent.data.LlmModel
@@ -38,6 +39,7 @@ import com.example.appfunctions.agent.domain.appfunction.GetInstalledAppsUseCase
 import com.example.appfunctions.agent.domain.chat.GetChatHistoryUseCase
 import com.example.appfunctions.agent.domain.chat.ManageThreadsUseCase
 import com.example.appfunctions.agent.domain.chat.SendMessageUseCase
+import com.example.appfunctions.agent.domain.elicitation.HasPendingElicitationUseCase
 import com.example.appfunctions.agent.domain.live.CheckAudioPermissionUseCase
 import com.example.appfunctions.agent.domain.live.CheckVoiceServiceActiveUseCase
 import com.example.appfunctions.agent.domain.pendingintent.ConsumePendingIntentUseCase
@@ -47,6 +49,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,6 +86,7 @@ class AgentDemoViewModelTest {
     private lateinit var observeActivePendingIntentsUseCase: ObserveActivePendingIntentsUseCase
     private lateinit var launchPendingIntentUseCase: LaunchPendingIntentUseCase
     private lateinit var consumePendingIntentUseCase: ConsumePendingIntentUseCase
+    private lateinit var hasPendingElicitationUseCase: HasPendingElicitationUseCase
     private lateinit var getInstalledAppsUseCase: GetInstalledAppsUseCase
     private lateinit var getAppFunctionsUseCase: GetAppFunctionsUseCase
 
@@ -119,6 +123,8 @@ class AgentDemoViewModelTest {
         observeActivePendingIntentsUseCase = mockk()
         launchPendingIntentUseCase = mockk()
         consumePendingIntentUseCase = mockk(relaxed = true)
+        hasPendingElicitationUseCase = mockk()
+        every { hasPendingElicitationUseCase(any()) } returns false
         getInstalledAppsUseCase = mockk()
         getAppFunctionsUseCase = mockk()
 
@@ -166,9 +172,60 @@ class AgentDemoViewModelTest {
             observeActivePendingIntentsUseCase,
             launchPendingIntentUseCase,
             consumePendingIntentUseCase,
+            hasPendingElicitationUseCase,
             getInstalledAppsUseCase,
             getAppFunctionsUseCase,
         ).also { viewModelStore.put("AgentDemoViewModel", it) }
+
+    @Test
+    fun `onEvent OnConfirmAction launches a pending action for a result when a call waits for it`() =
+        runTest {
+            threadsFlow.value = listOf(ThreadEntity("thread-1", System.currentTimeMillis(), testModelFlash, null))
+            val pendingIntent = mockk<PendingIntent>()
+            every { consumePendingIntentUseCase("pi-1") } returns pendingIntent
+            every { hasPendingElicitationUseCase("pi-1") } returns true
+            viewModel = createViewModel()
+
+            viewModel.onEvent(AgentUiEvent.OnConfirmAction("pi-1"))
+
+            assertEquals(
+                PendingActionLaunch("pi-1", pendingIntent),
+                (viewModel.uiState.value as AgentUiState.Loaded).pendingActionLaunch,
+            )
+            verify(exactly = 0) { launchPendingIntentUseCase(any()) }
+        }
+
+    @Test
+    fun `onEvent OnConfirmAction launches other pending intents directly`() =
+        runTest {
+            threadsFlow.value = listOf(ThreadEntity("thread-1", System.currentTimeMillis(), testModelFlash, null))
+            val pendingIntent = mockk<PendingIntent>()
+            every { consumePendingIntentUseCase("pi-1") } returns pendingIntent
+            every { launchPendingIntentUseCase(pendingIntent) } returns Result.success(Unit)
+            viewModel = createViewModel()
+
+            viewModel.onEvent(AgentUiEvent.OnConfirmAction("pi-1"))
+
+            verify { launchPendingIntentUseCase(pendingIntent) }
+            assertNull((viewModel.uiState.value as AgentUiState.Loaded).pendingActionLaunch)
+        }
+
+    @Test
+    fun `finished pending action resumes the waiting call`() =
+        runTest {
+            threadsFlow.value = listOf(ThreadEntity("thread-1", System.currentTimeMillis(), testModelFlash, null))
+            every { consumePendingIntentUseCase("pi-1") } returns mockk()
+            every { hasPendingElicitationUseCase("pi-1") } returns true
+            coEvery { agentOrchestrator.resumePendingElicitation("pi-1") } returns Unit
+            viewModel = createViewModel()
+            viewModel.onEvent(AgentUiEvent.OnConfirmAction("pi-1"))
+
+            viewModel.onEvent(AgentUiEvent.OnPendingActionLaunched("pi-1"))
+            assertNull((viewModel.uiState.value as AgentUiState.Loaded).pendingActionLaunch)
+            viewModel.onEvent(AgentUiEvent.OnPendingActionFinished)
+
+            coVerify { agentOrchestrator.resumePendingElicitation("pi-1") }
+        }
 
     @Test
     fun `onEvent OnModelSelected updates thread model when thread exists`() =

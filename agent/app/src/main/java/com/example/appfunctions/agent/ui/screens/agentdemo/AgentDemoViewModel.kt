@@ -37,6 +37,7 @@ import com.example.appfunctions.agent.domain.appfunction.GetInstalledAppsUseCase
 import com.example.appfunctions.agent.domain.chat.GetChatHistoryUseCase
 import com.example.appfunctions.agent.domain.chat.ManageThreadsUseCase
 import com.example.appfunctions.agent.domain.chat.SendMessageUseCase
+import com.example.appfunctions.agent.domain.elicitation.HasPendingElicitationUseCase
 import com.example.appfunctions.agent.domain.live.CheckAudioPermissionUseCase
 import com.example.appfunctions.agent.domain.live.CheckVoiceServiceActiveUseCase
 import com.example.appfunctions.agent.domain.pendingintent.ConsumePendingIntentUseCase
@@ -73,6 +74,7 @@ class AgentDemoViewModel
         private val observeActivePendingIntentsUseCase: ObserveActivePendingIntentsUseCase,
         private val launchPendingIntentUseCase: LaunchPendingIntentUseCase,
         private val consumePendingIntentUseCase: ConsumePendingIntentUseCase,
+        private val hasPendingElicitationUseCase: HasPendingElicitationUseCase,
         private val getInstalledAppsUseCase: GetInstalledAppsUseCase,
         private val getAppFunctionsUseCase: GetAppFunctionsUseCase,
     ) : ViewModel() {
@@ -82,6 +84,7 @@ class AgentDemoViewModel
         private val installedApps = MutableStateFlow<List<AppInfo>>(emptyList())
         private val modelChoices = MutableStateFlow(ModelChoices())
         private val liveSetupPrompt = MutableStateFlow<LiveSetupPrompt?>(null)
+        private val pendingActionLaunch = MutableStateFlow<PendingActionLaunch?>(null)
 
         private var observationJob: Job? = null
         private var createLiveThreadJob: Job? = null
@@ -132,6 +135,15 @@ class AgentDemoViewModel
                     if (currentState is AgentUiState.Loaded) {
                         _uiState.value =
                             currentState.copy(activePendingActionIds = activePendingActionIds)
+                    }
+                }
+            }
+
+            viewModelScope.launch {
+                pendingActionLaunch.collect { launch ->
+                    val currentState = _uiState.value
+                    if (currentState is AgentUiState.Loaded) {
+                        _uiState.value = currentState.copy(pendingActionLaunch = launch)
                     }
                 }
             }
@@ -217,6 +229,7 @@ class AgentDemoViewModel
                                 installedApps = config.installedApps,
                                 availableModels = config.modelChoices.availableModels,
                                 defaultModel = config.modelChoices.defaultModel,
+                                pendingActionLaunch = pendingActionLaunch.value,
                             )
 
                         if (currentThread == null) {
@@ -291,7 +304,27 @@ class AgentDemoViewModel
                 is AgentUiEvent.OnConfirmAction -> {
                     val pendingIntent = consumePendingIntentUseCase(event.pendingIntentId)
                     if (pendingIntent != null) {
-                        launchPendingIntentUseCase(pendingIntent)
+                        if (hasPendingElicitationUseCase(event.pendingIntentId)) {
+                            // An app function call waits for this pending action, so the screen
+                            // launches it for a result to retry the call when it finishes.
+                            pendingActionLaunch.value =
+                                PendingActionLaunch(event.pendingIntentId, pendingIntent)
+                        } else {
+                            launchPendingIntentUseCase(pendingIntent)
+                        }
+                    }
+                }
+                is AgentUiEvent.OnPendingActionLaunched -> {
+                    savedStateHandle[KEY_LAUNCHED_PENDING_ACTION_ID] = event.pendingIntentId
+                    pendingActionLaunch.value = null
+                }
+                AgentUiEvent.OnPendingActionFinished -> {
+                    val pendingIntentId =
+                        savedStateHandle.remove<String?>(KEY_LAUNCHED_PENDING_ACTION_ID)
+                    if (pendingIntentId != null) {
+                        viewModelScope.launch {
+                            agentOrchestrator.resumePendingElicitation(pendingIntentId)
+                        }
                     }
                 }
                 is AgentUiEvent.OnStartLiveSession -> {
@@ -411,6 +444,7 @@ class AgentDemoViewModel
             const val KEY_PENDING_LIVE_TARGET_PACKAGE = "pending_live_target_package"
             const val KEY_PENDING_LAUNCH_THREAD_ID = "pending_launch_live_thread_id"
             const val KEY_PREVIOUS_THREAD_ID = "previous_thread_id_before_live"
+            const val KEY_LAUNCHED_PENDING_ACTION_ID = "launched_pending_action_id"
         }
     }
 

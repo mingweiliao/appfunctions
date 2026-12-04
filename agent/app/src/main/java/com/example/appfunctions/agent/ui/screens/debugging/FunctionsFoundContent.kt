@@ -218,6 +218,21 @@ fun FunctionsFoundContent(
                                 )
                             }
                         }
+                        is ExecuteAppFunctionResult.InputRequired -> {
+                            SelectionContainer {
+                                Text(
+                                    text =
+                                        AppFunctionExceptionFormatter.format(
+                                            result.exception,
+                                            state.executedFunction?.id,
+                                        ),
+                                    style =
+                                        MaterialTheme.typography.bodyMedium.copy(
+                                            fontFamily = GoogleSansCodeFontFamily,
+                                        ),
+                                )
+                            }
+                        }
                         is ExecuteAppFunctionResult.Data -> {
                             ExecutionResultDataView(
                                 formattedJson = result.formattedJson,

@@ -189,6 +189,20 @@ fun AgentDemoScreen(viewModel: AgentDemoViewModel = hiltViewModel()) {
         }
     }
 
+    // The function that requested the pending action is retried once its activity finishes,
+    // whatever the result: the app determines the outcome from its own state.
+    val pendingActionLauncher =
+        rememberLauncherForActivityResult(contract = StartPendingActionForResult()) {
+            viewModel.onEvent(AgentUiEvent.OnPendingActionFinished)
+        }
+    val pendingActionLaunch = (uiState as? AgentUiState.Loaded)?.pendingActionLaunch
+    LaunchedEffect(pendingActionLaunch) {
+        if (pendingActionLaunch != null) {
+            pendingActionLauncher.launch(pendingActionLaunch.pendingIntent)
+            viewModel.onEvent(AgentUiEvent.OnPendingActionLaunched(pendingActionLaunch.pendingIntentId))
+        }
+    }
+
     val openAssistantSettings = {
         try {
             assistantSettingsLauncher.launch(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))

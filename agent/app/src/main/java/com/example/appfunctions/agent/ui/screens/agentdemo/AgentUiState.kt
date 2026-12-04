@@ -15,6 +15,7 @@
  */
 package com.example.appfunctions.agent.ui.screens.agentdemo
 
+import android.app.PendingIntent
 import com.example.appfunctions.agent.data.LlmModel
 import com.example.appfunctions.agent.data.db.entities.MessageEntity
 import com.example.appfunctions.agent.data.db.entities.ThreadEntity
@@ -40,6 +41,8 @@ sealed class AgentUiState {
         val availableModels: List<LlmModel> = emptyList(),
         /** The model for new threads among [availableModels], as its provider resolves it. */
         val defaultModel: LlmModel? = null,
+        /** A pending action the screen must launch for a result, or `null`. */
+        val pendingActionLaunch: PendingActionLaunch? = null,
     ) : AgentUiState() {
         /**
          * The model for a new thread: the current thread's model while [availableModels] offers it,
@@ -55,6 +58,15 @@ sealed class AgentUiState {
                     ?: defaultModel
     }
 }
+
+/**
+ * An app function's pending action to launch for a result. When its activity finishes, the agent
+ * retries the function that requested it.
+ */
+data class PendingActionLaunch(
+    val pendingIntentId: String,
+    val pendingIntent: PendingIntent,
+)
 
 /** Setup prompt or launch request emitted when starting a Live voice session. */
 sealed class LiveSetupPrompt {
@@ -90,6 +102,12 @@ sealed class AgentUiEvent {
     data class OnThreadSelected(val threadId: String) : AgentUiEvent()
 
     data class OnConfirmAction(val pendingIntentId: String) : AgentUiEvent()
+
+    /** The screen launched [PendingActionLaunch] for [pendingIntentId]. */
+    data class OnPendingActionLaunched(val pendingIntentId: String) : AgentUiEvent()
+
+    /** The activity of the launched pending action finished. */
+    data object OnPendingActionFinished : AgentUiEvent()
 
     data class OnStartLiveSession(val targetPackageName: String? = null) : AgentUiEvent()
 

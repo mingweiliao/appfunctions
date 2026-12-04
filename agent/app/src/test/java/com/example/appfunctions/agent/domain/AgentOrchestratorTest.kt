@@ -15,8 +15,12 @@
  */
 package com.example.appfunctions.agent.domain
 
+import android.app.PendingIntent
 import android.content.Intent
 import androidx.appfunctions.AppFunctionData
+import androidx.appfunctions.AppFunctionElicitationRequest
+import androidx.appfunctions.AppFunctionElicitationResponse
+import androidx.appfunctions.AppFunctionInputRequiredException
 import androidx.appfunctions.AppFunctionName
 import androidx.appfunctions.AppFunctionUriGrant
 import androidx.appfunctions.ExecuteAppFunctionResponse.Success.Companion.PROPERTY_RETURN_VALUE
@@ -32,6 +36,7 @@ import com.example.appfunctions.agent.data.AgentInternalTools
 import com.example.appfunctions.agent.data.AgentInternalTools.Companion.EXPAND_FUNCTION_DECLARATIONS
 import com.example.appfunctions.agent.data.AgentInternalTools.Companion.EXPAND_TOOL_DESCRIPTION
 import com.example.appfunctions.agent.data.FakeResultImageReader
+import com.example.appfunctions.agent.data.InMemoryPendingElicitationRepository
 import com.example.appfunctions.agent.data.LlmModel
 import com.example.appfunctions.agent.data.LlmProviderName
 import com.example.appfunctions.agent.data.ServiceTier
@@ -56,11 +61,14 @@ import com.example.appfunctions.agent.domain.chat.UpdateMessageParams
 import com.example.appfunctions.agent.domain.chat.UpdateMessageUseCase
 import com.example.appfunctions.agent.domain.chat.UpdateThreadParams
 import com.example.appfunctions.agent.domain.chat.UpdateThreadUseCase
+import com.example.appfunctions.agent.domain.elicitation.ConsumePendingElicitationUseCase
+import com.example.appfunctions.agent.domain.elicitation.SavePendingElicitationUseCase
 import com.example.appfunctions.agent.domain.pendingintent.SavePendingIntentUseCase
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flow
@@ -72,6 +80,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -90,6 +99,7 @@ class AgentOrchestratorTest {
     private val resultImageReader = FakeResultImageReader()
     private val sendMessageUseCase: SendMessageUseCase = mockk(relaxed = true)
     private val savePendingIntentUseCase: SavePendingIntentUseCase = mockk(relaxed = true)
+    private val pendingElicitationRepository = InMemoryPendingElicitationRepository()
 
     private lateinit var agentOrchestrator: AgentOrchestrator
 
@@ -113,6 +123,8 @@ class AgentOrchestratorTest {
                 executeAppFunctionUseCase = executeAppFunctionUseCase,
                 loadResultImagesUseCase = LoadResultImagesUseCase(resultImageReader),
                 savePendingIntentUseCase = savePendingIntentUseCase,
+                savePendingElicitationUseCase = SavePendingElicitationUseCase(pendingElicitationRepository),
+                consumePendingElicitationUseCase = ConsumePendingElicitationUseCase(pendingElicitationRepository),
             )
     }
 
@@ -983,6 +995,150 @@ class AgentOrchestratorTest {
             }
         }
 
+    @Test
+    fun `pending action shows the app's message with a button to launch it`() =
+        runTest {
+            val threadId = "thread_1"
+            val llmProvider = mockk<LlmProvider>()
+            val deleteMessageTool = createMockTool(CHAT_PKG, DELETE_MESSAGE)
+            val confirmIntent =
+                PendingIntent.getActivity(RuntimeEnvironment.getApplication(), 0, Intent(), PendingIntent.FLAG_IMMUTABLE)
+            setupDefaultMocks(
+                threadId,
+                createUserMessage(threadId, "Delete my last message"),
+                createThread(threadId),
+                llmProvider = llmProvider,
+            )
+            mockAppFunctions(listOf(deleteMessageTool))
+            setupTwoStepToolCallAndExecution(
+                llmProvider,
+                toolCall = LlmResponsePart.ToolCall(CHAT_PKG, DELETE_MESSAGE, emptyMap(), "call_1"),
+                secondResponseText = "Deleted.",
+                toolResultJson = "\"Message deleted.\"",
+            )
+            coEvery {
+                executeAppFunctionUseCase(deleteMessageTool, any(), threadId, inputResponses = emptyMap(), sealedRequestState = null)
+            } returns
+                ExecuteAppFunctionResult.InputRequired(
+                    AppFunctionInputRequiredException(
+                        mapOf(CONFIRM_DELETE to AppFunctionElicitationRequest.PendingAction("Confirm in ChatApp", confirmIntent)),
+                    ),
+                )
+
+            agentOrchestrator.observeAndProcessMessages(threadId)
+
+            coVerify {
+                sendMessageUseCase(
+                    threadId = threadId,
+                    role = MessageRole.ASSISTANT,
+                    textContent = "Confirm in ChatApp",
+                    processingStatus = MessageProcessingStatus.PROCESSED,
+                    pendingIntentId = any(),
+                )
+            }
+            verify { savePendingIntentUseCase(any(), confirmIntent) }
+        }
+
+    @Test
+    fun `finished pending action retries the call and sends its result to the model`() =
+        runTest {
+            val threadId = "thread_1"
+            val llmProvider = mockk<LlmProvider>()
+            val deleteMessageTool = createMockTool(CHAT_PKG, DELETE_MESSAGE)
+            val confirmIntent =
+                PendingIntent.getActivity(RuntimeEnvironment.getApplication(), 0, Intent(), PendingIntent.FLAG_IMMUTABLE)
+            setupDefaultMocks(
+                threadId,
+                createUserMessage(threadId, "Delete my last message"),
+                createThread(threadId),
+                llmProvider = llmProvider,
+            )
+            mockAppFunctions(listOf(deleteMessageTool))
+            setupTwoStepToolCallAndExecution(
+                llmProvider,
+                toolCall = LlmResponsePart.ToolCall(CHAT_PKG, DELETE_MESSAGE, emptyMap(), "call_1"),
+                secondResponseText = "Deleted.",
+                toolResultJson = "\"Message deleted.\"",
+            )
+            coEvery {
+                executeAppFunctionUseCase(deleteMessageTool, any(), threadId, inputResponses = emptyMap(), sealedRequestState = null)
+            } returns
+                ExecuteAppFunctionResult.InputRequired(
+                    AppFunctionInputRequiredException(
+                        mapOf(CONFIRM_DELETE to AppFunctionElicitationRequest.PendingAction("Confirm in ChatApp", confirmIntent)),
+                    ),
+                )
+            coEvery {
+                executeAppFunctionUseCase(
+                    deleteMessageTool,
+                    any(),
+                    threadId,
+                    inputResponses = mapOf(CONFIRM_DELETE to AppFunctionElicitationResponse.ActionFinished()),
+                    sealedRequestState = any(),
+                )
+            } returns ExecuteAppFunctionResult.Data(AppFunctionData.EMPTY, "\"Message deleted.\"")
+            agentOrchestrator.observeAndProcessMessages(threadId)
+            val pendingIntentId = slot<String>()
+            verify { savePendingIntentUseCase(capture(pendingIntentId), confirmIntent) }
+
+            agentOrchestrator.resumePendingElicitation(pendingIntentId.captured)
+
+            coVerify {
+                llmProvider.generateResponse(
+                    previousInteractionId = "interaction_1",
+                    input = LlmInput.ToolResponse(listOf(ToolOutput(DELETE_MESSAGE, "call_1", "\"Message deleted.\""))),
+                    tools = any(),
+                    apiKey = any(),
+                    modelName = any(),
+                )
+            }
+        }
+
+    @Test
+    fun `pending action resumes the call only once`() =
+        runTest {
+            val threadId = "thread_1"
+            val llmProvider = mockk<LlmProvider>()
+            val deleteMessageTool = createMockTool(CHAT_PKG, DELETE_MESSAGE)
+            val confirmIntent =
+                PendingIntent.getActivity(RuntimeEnvironment.getApplication(), 0, Intent(), PendingIntent.FLAG_IMMUTABLE)
+            setupDefaultMocks(
+                threadId,
+                createUserMessage(threadId, "Delete my last message"),
+                createThread(threadId),
+                llmProvider = llmProvider,
+            )
+            mockAppFunctions(listOf(deleteMessageTool))
+            setupTwoStepToolCallAndExecution(
+                llmProvider,
+                toolCall = LlmResponsePart.ToolCall(CHAT_PKG, DELETE_MESSAGE, emptyMap(), "call_1"),
+                secondResponseText = "Deleted.",
+                toolResultJson = "\"Message deleted.\"",
+            )
+            coEvery {
+                executeAppFunctionUseCase(deleteMessageTool, any(), threadId, inputResponses = emptyMap(), sealedRequestState = null)
+            } returns
+                ExecuteAppFunctionResult.InputRequired(
+                    AppFunctionInputRequiredException(
+                        mapOf(CONFIRM_DELETE to AppFunctionElicitationRequest.PendingAction("Confirm in ChatApp", confirmIntent)),
+                    ),
+                )
+            val actionFinished = mapOf(CONFIRM_DELETE to AppFunctionElicitationResponse.ActionFinished())
+            coEvery {
+                executeAppFunctionUseCase(deleteMessageTool, any(), threadId, inputResponses = actionFinished, sealedRequestState = any())
+            } returns ExecuteAppFunctionResult.Data(AppFunctionData.EMPTY, "\"Message deleted.\"")
+            agentOrchestrator.observeAndProcessMessages(threadId)
+            val pendingIntentId = slot<String>()
+            verify { savePendingIntentUseCase(capture(pendingIntentId), confirmIntent) }
+
+            agentOrchestrator.resumePendingElicitation(pendingIntentId.captured)
+            agentOrchestrator.resumePendingElicitation(pendingIntentId.captured)
+
+            coVerify(exactly = 1) {
+                executeAppFunctionUseCase(deleteMessageTool, any(), threadId, inputResponses = actionFinished, sealedRequestState = any())
+            }
+        }
+
     private val createNoteTool by lazy { createMockTool(NOTES_PKG, CREATE_NOTE) }
     private val expandToolDescriptionTool by lazy {
         createMockTool(AgentInternalTools.INTERNAL_TOOL_PACKAGE, EXPAND_TOOL_DESCRIPTION)
@@ -1261,5 +1417,8 @@ class AgentOrchestratorTest {
         const val GENERATE_IMAGE = "generateImage"
         const val WALLPAPER_PKG = "com.example.wallpaper"
         const val SET_WALLPAPER = "setWallpaper"
+        const val CHAT_PKG = "com.example.chatapp"
+        const val DELETE_MESSAGE = "deleteMessage"
+        const val CONFIRM_DELETE = "confirm_delete"
     }
 }

@@ -17,9 +17,13 @@ package com.example.appfunctions.agent.domain
 
 import android.app.PendingIntent
 import android.util.Log
+import androidx.appfunctions.AppFunctionElicitationRequest
+import androidx.appfunctions.AppFunctionElicitationResponse
+import androidx.appfunctions.AppFunctionInputResponse
 import androidx.appfunctions.metadata.AppFunctionMetadata
 import com.example.appfunctions.agent.data.AgentInternalTools
 import com.example.appfunctions.agent.data.LlmProviderName
+import com.example.appfunctions.agent.data.PendingElicitation
 import com.example.appfunctions.agent.data.SettingsRepository
 import com.example.appfunctions.agent.data.ToolDiscoveryTools
 import com.example.appfunctions.agent.data.db.entities.MessageAttachment
@@ -43,6 +47,8 @@ import com.example.appfunctions.agent.domain.chat.UpdateMessageParams
 import com.example.appfunctions.agent.domain.chat.UpdateMessageUseCase
 import com.example.appfunctions.agent.domain.chat.UpdateThreadParams
 import com.example.appfunctions.agent.domain.chat.UpdateThreadUseCase
+import com.example.appfunctions.agent.domain.elicitation.ConsumePendingElicitationUseCase
+import com.example.appfunctions.agent.domain.elicitation.SavePendingElicitationUseCase
 import com.example.appfunctions.agent.domain.pendingintent.SavePendingIntentUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
@@ -77,6 +83,8 @@ class AgentOrchestrator
         private val executeAppFunctionUseCase: ExecuteAppFunctionUseCase,
         private val loadResultImagesUseCase: LoadResultImagesUseCase,
         private val savePendingIntentUseCase: SavePendingIntentUseCase,
+        private val savePendingElicitationUseCase: SavePendingElicitationUseCase,
+        private val consumePendingElicitationUseCase: ConsumePendingElicitationUseCase,
     ) {
         private val _status = MutableStateFlow<AgentStatus>(AgentStatus.Idle)
 
@@ -102,9 +110,29 @@ class AgentOrchestrator
                 }
             }
 
+        /**
+         * Retries the app function call that waited for the user to finish the pending action of
+         * [pendingIntentId], then continues the agent turn with its result.
+         *
+         * Called after the pending action's activity finishes. The retry answers the pending action
+         * request with [AppFunctionElicitationResponse.ActionFinished]; the app determines the
+         * outcome of the user's interaction from its own state.
+         */
+        suspend fun resumePendingElicitation(pendingIntentId: String) {
+            val pendingElicitation = consumePendingElicitationUseCase(pendingIntentId) ?: return
+            val thread =
+                manageThreadsUseCase.getThread(pendingElicitation.message.threadId).filterNotNull().first()
+            processMessage(pendingElicitation.message, thread, resumeFrom = pendingElicitation)
+        }
+
+        /**
+         * Runs the agent turn for [message]. If [resumeFrom] is set, the turn continues from the call
+         * that waited for a pending action instead of starting with [message]'s text.
+         */
         private suspend fun processMessage(
             message: MessageEntity,
             thread: ThreadEntity,
+            resumeFrom: PendingElicitation? = null,
         ) {
             _status.value = AgentStatus.Thinking
 
@@ -149,9 +177,16 @@ class AgentOrchestrator
                     message = message,
                     thread = thread,
                     apiKey = apiKey,
-                    tools = tools,
+                    // The waiting function may have been loaded through tool discovery.
+                    tools =
+                        if (resumeFrom == null || tools.any { it.name == resumeFrom.function.name }) {
+                            tools
+                        } else {
+                            tools + resumeFrom.function
+                        },
                     progressiveToolDisclosure = progressiveToolDisclosure,
                     initialInput = message.textContent,
+                    resumeFrom = resumeFrom,
                 )
 
                 _status.value = AgentStatus.Idle
@@ -176,6 +211,7 @@ class AgentOrchestrator
             tools: List<AppFunctionMetadata>,
             progressiveToolDisclosure: Boolean,
             initialInput: String,
+            resumeFrom: PendingElicitation? = null,
         ) {
             val provider = thread.llmModel.providerName
             val modelName = thread.llmModel.modelName
@@ -193,6 +229,36 @@ class AgentOrchestrator
 
             if (progressiveToolDisclosure && activeTools.any { it.isToolDiscoveryTool() }) {
                 _status.value = AgentStatus.CheckingCapabilities
+            }
+
+            if (resumeFrom != null) {
+                // Retry the waiting call now that the pending action finished, and answer the
+                // model's call from the interaction that made it.
+                val toolResult =
+                    executeToolCalls(
+                        listOf(resumeFrom.toolCall),
+                        activeTools,
+                        progressiveToolDisclosure,
+                        message,
+                        capturedAttachments,
+                        inputResponses =
+                            resumeFrom.previousInputResponses +
+                                (resumeFrom.inputKey to AppFunctionElicitationResponse.ActionFinished()),
+                        sealedRequestState = resumeFrom.sealedRequestState,
+                    )
+                when (
+                    val handleResult =
+                        handleToolCallsResult(toolResult, textContent = "", message, resumeFrom.interactionId)
+                ) {
+                    is HandleResult.Continue -> {
+                        currentToolOutputs = handleResult.toolOutputs
+                        previousInteractionId = handleResult.interactionId
+                    }
+
+                    is HandleResult.Stop -> {
+                        continueLoop = false
+                    }
+                }
             }
 
             while (continueLoop) {
@@ -263,6 +329,21 @@ class AgentOrchestrator
                 val pendingIntent: PendingIntent,
             ) : ExecuteToolCallsResult()
 
+            /**
+             * [function] asked the user to finish a pending action in its app before [toolCall] can
+             * be retried.
+             */
+            data class PendingAction(
+                val pendingIntentId: String,
+                val pendingIntent: PendingIntent,
+                val displayMessage: String,
+                val toolCall: LlmResponsePart.ToolCall,
+                val function: AppFunctionMetadata,
+                val inputKey: String,
+                val inputResponses: Map<String, AppFunctionInputResponse>,
+                val sealedRequestState: ByteArray?,
+            ) : ExecuteToolCallsResult()
+
             object Error : ExecuteToolCallsResult()
         }
 
@@ -293,50 +374,15 @@ class AgentOrchestrator
                     val textContent = textParts.joinToString("\n") { it.text }
 
                     if (toolCalls.isNotEmpty()) {
-                        when (
-                            val toolResult =
-                                executeToolCalls(
-                                    toolCalls,
-                                    activeTools,
-                                    progressiveToolDisclosure,
-                                    message,
-                                    capturedAttachments,
-                                )
-                        ) {
-                            is ExecuteToolCallsResult.Success -> {
-                                if (textContent.isNotEmpty()) {
-                                    sendMessageUseCase(
-                                        threadId = message.threadId,
-                                        role = MessageRole.ASSISTANT,
-                                        textContent = textContent,
-                                        processingStatus = MessageProcessingStatus.PROCESSED,
-                                    )
-                                }
-                                HandleResult.Continue(
-                                    toolResult.toolOutputs,
-                                    response.interactionId,
-                                )
-                            }
-
-                            is ExecuteToolCallsResult.PendingIntentAction -> {
-                                savePendingIntentUseCase(
-                                    toolResult.pendingIntentId,
-                                    toolResult.pendingIntent,
-                                )
-                                sendMessageUseCase(
-                                    threadId = message.threadId,
-                                    role = MessageRole.ASSISTANT,
-                                    textContent = textContent,
-                                    processingStatus = MessageProcessingStatus.PROCESSED,
-                                    pendingIntentId = toolResult.pendingIntentId,
-                                )
-                                HandleResult.Stop
-                            }
-
-                            is ExecuteToolCallsResult.Error -> {
-                                HandleResult.Stop
-                            }
-                        }
+                        val toolResult =
+                            executeToolCalls(
+                                toolCalls,
+                                activeTools,
+                                progressiveToolDisclosure,
+                                message,
+                                capturedAttachments,
+                            )
+                        handleToolCallsResult(toolResult, textContent, message, response.interactionId)
                     } else {
                         if (textContent.isNotEmpty() || capturedAttachments.isNotEmpty()) {
                             sendMessageUseCase(
@@ -364,12 +410,97 @@ class AgentOrchestrator
             }
         }
 
+        /**
+         * Handles the result of the tool calls the model made in [interactionId], along with the
+         * model's [textContent] from the same response.
+         */
+        private suspend fun handleToolCallsResult(
+            toolResult: ExecuteToolCallsResult,
+            textContent: String,
+            message: MessageEntity,
+            interactionId: String,
+        ): HandleResult =
+            when (toolResult) {
+                is ExecuteToolCallsResult.Success -> {
+                    if (textContent.isNotEmpty()) {
+                        sendMessageUseCase(
+                            threadId = message.threadId,
+                            role = MessageRole.ASSISTANT,
+                            textContent = textContent,
+                            processingStatus = MessageProcessingStatus.PROCESSED,
+                        )
+                    }
+                    HandleResult.Continue(toolResult.toolOutputs, interactionId)
+                }
+
+                is ExecuteToolCallsResult.PendingIntentAction -> {
+                    savePendingIntentUseCase(
+                        toolResult.pendingIntentId,
+                        toolResult.pendingIntent,
+                    )
+                    sendMessageUseCase(
+                        threadId = message.threadId,
+                        role = MessageRole.ASSISTANT,
+                        textContent = textContent,
+                        processingStatus = MessageProcessingStatus.PROCESSED,
+                        pendingIntentId = toolResult.pendingIntentId,
+                    )
+                    HandleResult.Stop
+                }
+
+                is ExecuteToolCallsResult.PendingAction -> {
+                    // Park the call until the user finishes the pending action, which resumes the
+                    // turn through resumePendingElicitation.
+                    savePendingIntentUseCase(
+                        toolResult.pendingIntentId,
+                        toolResult.pendingIntent,
+                    )
+                    savePendingElicitationUseCase(
+                        toolResult.pendingIntentId,
+                        PendingElicitation(
+                            message = message,
+                            interactionId = interactionId,
+                            toolCall = toolResult.toolCall,
+                            function = toolResult.function,
+                            inputKey = toolResult.inputKey,
+                            previousInputResponses = toolResult.inputResponses,
+                            sealedRequestState = toolResult.sealedRequestState,
+                        ),
+                    )
+                    sendMessageUseCase(
+                        threadId = message.threadId,
+                        role = MessageRole.ASSISTANT,
+                        textContent =
+                            listOf(textContent, toolResult.displayMessage)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n\n"),
+                        processingStatus = MessageProcessingStatus.PROCESSED,
+                        pendingIntentId = toolResult.pendingIntentId,
+                    )
+                    HandleResult.Stop
+                }
+
+                is ExecuteToolCallsResult.Error -> {
+                    HandleResult.Stop
+                }
+            }
+
+        /**
+         * Executes the model's [toolCalls].
+         *
+         * @param inputResponses Answers to the input requests of a previous call, sent with every
+         *   call in [toolCalls]. Only set when retrying a single call that waited for input.
+         * @param sealedRequestState The opaque state of the previous call, sent back unchanged with
+         *   every call in [toolCalls]. Only set when retrying a single call that waited for input.
+         */
         private suspend fun executeToolCalls(
             toolCalls: List<LlmResponsePart>,
             activeTools: MutableList<AppFunctionMetadata>,
             progressiveToolDisclosure: Boolean,
             message: MessageEntity,
             capturedAttachments: MutableList<MessageAttachment>,
+            inputResponses: Map<String, AppFunctionInputResponse> = emptyMap(),
+            sealedRequestState: ByteArray? = null,
         ): ExecuteToolCallsResult {
             val results = mutableListOf<ToolOutput>()
             val attachments = mutableListOf<MessageAttachment>()
@@ -459,6 +590,8 @@ class AgentOrchestrator
                             function = matchingTool,
                             parameters = appFunctionDataResult.getOrThrow(),
                             threadId = message.threadId,
+                            inputResponses = inputResponses,
+                            sealedRequestState = sealedRequestState,
                         )
                 ) {
                     is ExecuteAppFunctionResult.Data -> {
@@ -494,6 +627,38 @@ class AgentOrchestrator
                         return ExecuteToolCallsResult.PendingIntentAction(
                             pendingIntentId = UUID.randomUUID().toString(),
                             pendingIntent = executionResult.pendingIntent,
+                        )
+                    }
+
+                    is ExecuteAppFunctionResult.InputRequired -> {
+                        val pendingAction =
+                            executionResult.exception.inputRequests.entries.firstNotNullOfOrNull { (key, request) ->
+                                (request as? AppFunctionElicitationRequest.PendingAction)?.let { key to it }
+                            }
+                        if (pendingAction != null) {
+                            val (inputKey, request) = pendingAction
+                            return ExecuteToolCallsResult.PendingAction(
+                                pendingIntentId = UUID.randomUUID().toString(),
+                                pendingIntent = request.pendingIntent,
+                                displayMessage = request.displayMessage.toString(),
+                                toolCall = toolCall,
+                                function = matchingTool,
+                                inputKey = inputKey,
+                                inputResponses = inputResponses,
+                                sealedRequestState = executionResult.exception.sealedRequestState,
+                            )
+                        }
+                        // Other input requests, such as forms, aren't supported yet.
+                        results.add(
+                            ToolOutput(
+                                functionId = toolCall.functionId,
+                                callId = toolCall.callId,
+                                result =
+                                    AppFunctionExceptionFormatter.format(
+                                        executionResult.exception,
+                                        toolCall.functionId,
+                                    ),
+                            ),
                         )
                     }
 

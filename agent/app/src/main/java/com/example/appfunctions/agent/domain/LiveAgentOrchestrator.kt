@@ -533,6 +533,21 @@ class LiveAgentOrchestrator
                                 ),
                             )
                         }
+
+                        // TODO: Support input requests in live mode.
+                        is ExecuteAppFunctionResult.InputRequired -> {
+                            outputs.add(
+                                ToolOutput(
+                                    functionId = toolCall.functionId,
+                                    callId = toolCall.callId,
+                                    result =
+                                        AppFunctionExceptionFormatter.format(
+                                            executionResult.exception,
+                                            toolCall.functionId,
+                                        ),
+                                ),
+                            )
+                        }
                     }
                 }
 
