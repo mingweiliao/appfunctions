@@ -18,21 +18,29 @@ package com.example.chatapp.appfunctions
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
+import android.os.PersistableBundle
 import androidx.annotation.RequiresApi
 import androidx.appfunctions.AppFunctionAppUnknownException
 import androidx.appfunctions.AppFunctionDeclaration
+import androidx.appfunctions.AppFunctionDeniedException
 import androidx.appfunctions.AppFunctionElementNotFoundException
+import androidx.appfunctions.AppFunctionElicitationRequest
+import androidx.appfunctions.AppFunctionElicitationResponse
+import androidx.appfunctions.AppFunctionInputRequiredException
 import androidx.appfunctions.AppFunctionInvalidArgumentException
 import androidx.appfunctions.AppFunctionService
 import androidx.appfunctions.AppFunctionServiceEntryPoint
 import androidx.appfunctions.AppFunctionStringValueConstraint
 import androidx.appfunctions.AppFunctionTextResource
+import androidx.appfunctions.ExecuteAppFunctionRequest
 import androidx.appfunctions.ExperimentalAppFunctionsApi
 import com.example.chatapp.data.CallManager
+import com.example.chatapp.data.DeleteConfirmationRepository
 import com.example.chatapp.data.DisplayMessage
 import com.example.chatapp.data.MessageRepository
 import com.example.chatapp.data.RecipientsRepository
 import com.example.chatapp.data.WallpaperRepository
+import com.example.chatapp.shared.R
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -57,6 +65,8 @@ abstract class BaseChatAppFunctionService : AppFunctionService() {
     @Inject lateinit var callManager: CallManager
 
     @Inject lateinit var wallpaperRepository: WallpaperRepository
+
+    @Inject lateinit var deleteConfirmationRepository: DeleteConfirmationRepository
 
     /**
      * Search for message recipients or chat groups by name or email.
@@ -329,6 +339,7 @@ abstract class BaseChatAppFunctionService : AppFunctionService() {
                                     messageBody = it.content,
                                     timestamp = it.sentAt,
                                     senderDisplayName = senderDisplayName,
+                                    messageId = it.id,
                                 )
                             },
                     ),
@@ -338,6 +349,91 @@ abstract class BaseChatAppFunctionService : AppFunctionService() {
 
         return results
     }
+
+    /**
+     * Delete a message from the conversation with an individual contact or group, after the user confirms it in ChatApp.
+     * Required workflow: Call "searchMessages" first to obtain the endpointValue and messageId of the message.
+     * The first call throws [AppFunctionInputRequiredException] with a pending action that opens ChatApp for the user
+     * to confirm. After the user finishes, call this function again with the same arguments to complete the deletion.
+     *
+     * @param endpointValue The unique identifier of the contact or group whose conversation contains the message.
+     * @param messageId The unique identifier of the message to delete, obtained from searchMessages.
+     * @return A human-readable message confirming the deletion.
+     * @throws AppFunctionElementNotFoundException If no message matches messageId in the conversation with endpointValue. If thrown, call "searchMessages" to find the correct IDs.
+     * @throws AppFunctionInputRequiredException If the user hasn't confirmed the deletion yet. If thrown, launch the pending action, then call this function again with the same arguments and the returned request state.
+     * @throws AppFunctionDeniedException If the user didn't confirm the deletion. If thrown, tell the user the message was not deleted.
+     */
+    @AppFunctionDeclaration(isDescribedByKDoc = true)
+    suspend fun deleteMessage(
+        request: ExecuteAppFunctionRequest,
+        endpointValue: String,
+        messageId: String,
+    ): String {
+        val message =
+            messageRepository.getMessages(endpointValue).first().find { it.id == messageId }
+                ?: throw AppFunctionElementNotFoundException(
+                    "No message found for messageId: $messageId in the conversation with endpointValue: $endpointValue",
+                )
+
+        if (request.inputResponses[CONFIRM_DELETE_INPUT_KEY] !is AppFunctionElicitationResponse.ActionFinished) {
+            val confirmationId =
+                deleteConfirmationRepository.createConfirmation(recipientId = endpointValue, messageId = messageId)
+            throw AppFunctionInputRequiredException(
+                inputRequests =
+                    mapOf(
+                        CONFIRM_DELETE_INPUT_KEY to
+                            AppFunctionElicitationRequest.PendingAction(
+                                displayMessage = getString(R.string.confirm_delete_message_display_message),
+                                pendingIntent = createConfirmDeletePendingIntent(confirmationId, message),
+                            ),
+                    ),
+                errorMessage = "The user must confirm deleting the message in ChatApp.",
+                // The library seals the state, so the caller can only send it back unchanged, and
+                // only for this function with the same arguments.
+                requestState = PersistableBundle().apply { putString(KEY_CONFIRMATION_ID, confirmationId) },
+                requestStateTtlMillis = DeleteConfirmationRepository.CONFIRMATION_TIMEOUT.inWholeMilliseconds,
+            )
+        }
+
+        // ActionFinished isn't proof of confirmation, so check the approval the confirmation UI
+        // recorded for the request this call continues.
+        val confirmationId =
+            request.requestState?.getString(KEY_CONFIRMATION_ID)
+                ?: throw AppFunctionDeniedException(
+                    "Missing or expired request state. Call this function again without input responses.",
+                )
+        if (
+            !deleteConfirmationRepository.consumeApproval(
+                confirmationId = confirmationId,
+                recipientId = endpointValue,
+                messageId = messageId,
+            )
+        ) {
+            throw AppFunctionDeniedException("The user didn't confirm deleting the message.")
+        }
+        if (!messageRepository.deleteMessage(recipientId = endpointValue, messageId = messageId)) {
+            throw AppFunctionElementNotFoundException(
+                "No message found for messageId: $messageId in the conversation with endpointValue: $endpointValue",
+            )
+        }
+        return "Message deleted."
+    }
+
+    /** Creates the activity [PendingIntent] that asks the user to approve [confirmationId] to delete [message]. */
+    private fun createConfirmDeletePendingIntent(
+        confirmationId: String,
+        message: DisplayMessage,
+    ): PendingIntent =
+        PendingIntent.getActivity(
+            this,
+            0,
+            ConfirmDeleteMessageActivity.createIntent(
+                context = this,
+                confirmationId = confirmationId,
+                messagePreview = message.content,
+            ),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
 
     private fun buildEditMessageUri(
         endpointValue: String,
@@ -364,5 +460,13 @@ abstract class BaseChatAppFunctionService : AppFunctionService() {
             } else {
                 "Me"
             }
+    }
+
+    private companion object {
+        /** Key of the input request that asks the user to confirm a deletion in [deleteMessage]. */
+        const val CONFIRM_DELETE_INPUT_KEY = "confirm_delete"
+
+        /** Key of the confirmation ID in the request state of [deleteMessage]. */
+        const val KEY_CONFIRMATION_ID = "confirmationId"
     }
 }

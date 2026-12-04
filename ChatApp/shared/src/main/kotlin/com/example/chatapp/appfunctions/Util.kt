@@ -82,6 +82,8 @@ data class Message(
     val timestamp: Long,
     /** The human-readable name of the sender. */
     val senderDisplayName: String,
+    /** The unique identifier of the message, used to refer to it in other functions such as deleteMessage. */
+    val messageId: String,
 )
 
 /**

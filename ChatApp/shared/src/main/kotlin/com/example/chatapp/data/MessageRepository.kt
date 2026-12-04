@@ -49,6 +49,18 @@ interface MessageRepository {
     )
 
     /**
+     * Deletes a message from the conversation with a recipient.
+     *
+     * @param recipientId The unique identifier of the recipient or group the message belongs to.
+     * @param messageId The unique identifier of the message to delete.
+     * @return `true` if the message was found and deleted, `false` otherwise.
+     */
+    fun deleteMessage(
+        recipientId: String,
+        messageId: String,
+    ): Boolean
+
+    /**
      * Sends a message to the specified recipients.
      *
      * @param text The content of the message to be sent.
@@ -97,6 +109,20 @@ class MessageRepositoryImpl
                 val updatedMessages = listOf(message) + currentMessages
                 currentMap + (recipientId to updatedMessages)
             }
+        }
+
+        override fun deleteMessage(
+            recipientId: String,
+            messageId: String,
+        ): Boolean {
+            var deleted = false
+            inMemoryMessages.update { currentMap ->
+                val currentMessages = currentMap[recipientId] ?: return@update currentMap
+                val updatedMessages = currentMessages.filterNot { it.id == messageId }
+                deleted = updatedMessages.size != currentMessages.size
+                currentMap + (recipientId to updatedMessages)
+            }
+            return deleted
         }
 
         /** Random delay to simulate network. */

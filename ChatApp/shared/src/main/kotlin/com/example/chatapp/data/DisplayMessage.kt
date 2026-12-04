@@ -16,6 +16,7 @@
 package com.example.chatapp.data
 
 import android.net.Uri
+import java.util.UUID
 
 /**
  * A chat message.
@@ -45,4 +46,8 @@ data class DisplayMessage(
      * Images attached to the message.
      */
     val images: List<Uri> = emptyList(),
+    /**
+     * The unique identifier of the message.
+     */
+    val id: String = UUID.randomUUID().toString(),
 )
